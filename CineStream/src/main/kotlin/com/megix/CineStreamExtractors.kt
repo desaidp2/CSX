@@ -815,7 +815,7 @@ object CineStreamExtractors {
         var state = mix(mix(hashed) xor mix(mediaId xor 0x9e3779b9.toInt()))
         val table = HashMap<Int, Int>()
         repeat(8) { index ->
-            val slot = Integer.remainderUnsigned(state, 61)
+            val slot = ((state.toLong() and 0xffffffffL) % 61L).toInt()
             state = Integer.rotateLeft(state + 0x9e3779b9.toInt(), 7 + index)
             table[slot] = state xor mix(state)
             state = mix(state + slot)
