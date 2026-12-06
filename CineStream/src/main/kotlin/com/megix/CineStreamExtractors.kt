@@ -717,37 +717,38 @@ object CineStreamExtractors {
             "Referer" to "$vidyBaseAPI/"
         )
         val servers = listOf(
-            "boise", "miami", "vegas", "reno", "oakland", "seattle",
-            "phoenix", "atlanta", "portland", "austin", "dallas", "tampa",
-            "orlando", "munich", "berlin", "paris", "delhi", "cancun"
+            "vegas", "reno", "oakland", "seattle", "phoenix", "atlanta",
+            "portland", "austin", "dallas", "tampa", "orlando", "munich",
+            "berlin", "paris", "delhi", "cancun"
         )
 
         val mediaType = if (season == null) "movie" else "tv"
-        // The upstream query is quote()-encoded before form/query encoding.
+        // Vidy quote()-encodes the title before URL query encoding.
         val quotedTitle = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
+        val seedText = app.get("$vidyAPI/seed?mediaId=$tmdbId", headers = headers).text
+        val seed = JSONObject(seedText).getString("seed")
 
         fun enc(value: String?): String =
             URLEncoder.encode(value.orEmpty(), "UTF-8")
 
+        val commonParams = buildList {
+            add("title=${enc(quotedTitle)}")
+            add("mediaType=$mediaType")
+            add("year=${year ?: ""}")
+            add("tmdbId=$tmdbId")
+            add("imdbId=${enc(imdbId)}")
+            if (season != null) {
+                add("seasonId=$season")
+                add("episodeId=${episode ?: ""}")
+            }
+            add("enc=2")
+            add("seed=${enc(seed)}")
+        }.joinToString("&")
+
         servers.safeAmap { server ->
             runCatching {
-                // Seeds are short-lived, so obtain a fresh one for every backend.
-                val seedText = app.get("$vidyAPI/seed?mediaId=$tmdbId", headers = headers).text
-                val seed = JSONObject(seedText).getString("seed")
-                val commonParams = buildList {
-                    add("title=${enc(quotedTitle)}")
-                    add("mediaType=$mediaType")
-                    add("year=${year ?: ""}")
-                    add("tmdbId=$tmdbId")
-                    add("imdbId=${enc(imdbId)}")
-                    if (season != null) {
-                        add("seasonId=$season")
-                        add("episodeId=${episode ?: ""}")
-                    }
-                    add("enc=2")
-                    add("seed=${enc(seed)}")
-                }.joinToString("&")
-                val payload = app.get("$vidyAPI/$server/sources?$commonParams", headers = headers).text
+                val backendParams = if (server == "munich") "$commonParams&language=german" else commonParams
+                val payload = app.get("$vidyAPI/$server/sources?$backendParams", headers = headers).text
                 val decoded = decodeVidyPayload(payload, seed, tmdbId)
                 val sources = decoded.optJSONArray("sources") ?: JSONArray()
 
@@ -759,7 +760,10 @@ object CineStreamExtractors {
                         item.has("keySystem")
                     ) continue
 
-                    val quality = item.optString("quality").ifBlank { "Vidy" }
+                    val claim = item.optString("quality")
+                    if (server == "austin" && claim != "English") continue
+                    if (server == "delhi" && claim != "Hindi") continue
+                    val quality = claim.takeIf { it.matches(Regex("(2160|1080|720|480|360)p")) } ?: "Auto"
                     val linkType = when {
                         sourceUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
                         sourceUrl.contains(".mp4", true) || sourceUrl.contains(".mkv", true) -> ExtractorLinkType.VIDEO
