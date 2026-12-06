@@ -723,27 +723,30 @@ object CineStreamExtractors {
         )
 
         val mediaType = if (season == null) "movie" else "tv"
-        val seedText = app.get("$vidyAPI/seed?mediaId=$tmdbId", headers = headers).text
-        val seed = JSONObject(seedText).getString("seed")
+        // The upstream query is quote()-encoded before form/query encoding.
+        val quotedTitle = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
 
         fun enc(value: String?): String =
             URLEncoder.encode(value.orEmpty(), "UTF-8")
 
-        val commonParams = buildList {
-            add("title=${enc(title)}")
-            add("mediaType=$mediaType")
-            add("year=${year ?: ""}")
-            add("tmdbId=$tmdbId")
-            add("imdbId=${enc(imdbId)}")
-            if (season != null) {
-                add("seasonId=$season")
-                add("episodeId=${episode ?: ""}")
-            }
-            add("seed=${enc(seed)}")
-        }.joinToString("&")
-
         servers.safeAmap { server ->
             runCatching {
+                // Seeds are short-lived, so obtain a fresh one for every backend.
+                val seedText = app.get("$vidyAPI/seed?mediaId=$tmdbId", headers = headers).text
+                val seed = JSONObject(seedText).getString("seed")
+                val commonParams = buildList {
+                    add("title=${enc(quotedTitle)}")
+                    add("mediaType=$mediaType")
+                    add("year=${year ?: ""}")
+                    add("tmdbId=$tmdbId")
+                    add("imdbId=${enc(imdbId)}")
+                    if (season != null) {
+                        add("seasonId=$season")
+                        add("episodeId=${episode ?: ""}")
+                    }
+                    add("enc=2")
+                    add("seed=${enc(seed)}")
+                }.joinToString("&")
                 val payload = app.get("$vidyAPI/$server/sources?$commonParams", headers = headers).text
                 val decoded = decodeVidyPayload(payload, seed, tmdbId)
                 val sources = decoded.optJSONArray("sources") ?: JSONArray()
@@ -793,7 +796,6 @@ object CineStreamExtractors {
         val normalized = payload.trim().replace('-', '+').replace('_', '/')
         val padded = normalized + "=".repeat((4 - normalized.length % 4) % 4)
         val data = android.util.Base64.decode(padded, android.util.Base64.DEFAULT)
-        val mask = 0xffffffffL
 
         fun mix(input: Int): Int {
             var value = input
