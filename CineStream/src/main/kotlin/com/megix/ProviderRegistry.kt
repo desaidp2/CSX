@@ -88,6 +88,10 @@ object ProviderRegistry {
             key = "p_videasy", displayName = "Videasy",
             executeStandard = { res, subCb, cb -> invokeVideasy(res.title, res.tmdbId, res.imdbId, res.year, res.season, res.episode, subCb, cb) }
         ),
+        ProviderDef(
+            key = "p_vidy", displayName = "Vidy",
+            executeStandard = { res, subCb, cb -> invokeVidy(res.title, res.tmdbId, res.imdbId, res.year, res.season, res.episode, subCb, cb) }
+        ),
         // ProviderDef(
         //     key = "p_vidlink", displayName = "Vidlink",
         //     executeStandard = { res, subCb, cb -> invokeVidlink(res.tmdbId, res.season, res.episode, subCb, cb) },

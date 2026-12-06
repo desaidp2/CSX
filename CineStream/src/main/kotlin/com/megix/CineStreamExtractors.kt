@@ -693,6 +693,160 @@ object CineStreamExtractors {
         }
     }
 
+
+    /**
+     * Vidy uses a per-request seed and an in-band mvm1 payload cipher.
+     * Each backend is isolated so a failed mirror does not block the others.
+     */
+    suspend fun invokeVidy(
+        title: String? = null,
+        tmdbId: Int? = null,
+        imdbId: String? = null,
+        year: Int? = null,
+        season: Int? = null,
+        episode: Int? = null,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        if (title.isNullOrBlank() || tmdbId == null) return
+
+        val headers = mapOf(
+            "Accept" to "*/*",
+            "User-Agent" to USER_AGENT,
+            "Origin" to vidyBaseAPI,
+            "Referer" to "$vidyBaseAPI/"
+        )
+        val servers = listOf(
+            "vegas", "reno", "oakland", "seattle", "phoenix", "atlanta",
+            "portland", "austin", "dallas", "tampa", "orlando", "munich",
+            "berlin", "paris", "delhi", "cancun"
+        )
+
+        val mediaType = if (season == null) "movie" else "tv"
+        // Vidy quote()-encodes the title before URL query encoding.
+        val quotedTitle = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
+        val seedText = app.get("$vidyAPI/seed?mediaId=$tmdbId", headers = headers).text
+        val seed = JSONObject(seedText).getString("seed")
+
+        fun enc(value: String?): String =
+            URLEncoder.encode(value.orEmpty(), "UTF-8")
+
+        val commonParams = buildList {
+            add("title=${enc(quotedTitle)}")
+            add("mediaType=$mediaType")
+            add("year=${year ?: ""}")
+            add("tmdbId=$tmdbId")
+            add("imdbId=${enc(imdbId)}")
+            if (season != null) {
+                add("seasonId=$season")
+                add("episodeId=${episode ?: ""}")
+            }
+            add("enc=2")
+            add("seed=${enc(seed)}")
+        }.joinToString("&")
+
+        servers.safeAmap { server ->
+            runCatching {
+                val backendParams = if (server == "munich") "$commonParams&language=german" else commonParams
+                val payload = app.get("$vidyAPI/$server/sources?$backendParams", headers = headers).text
+                val decoded = decodeVidyPayload(payload, seed, tmdbId)
+                val sources = decoded.optJSONArray("sources") ?: JSONArray()
+
+                for (i in 0 until sources.length()) {
+                    val item = sources.optJSONObject(i) ?: continue
+                    val sourceUrl = item.optString("url").takeIf { it.isNotBlank() } ?: continue
+                    if (item.optBoolean("drm", false) ||
+                        item.optString("type").contains("drm", ignoreCase = true) ||
+                        item.has("keySystem")
+                    ) continue
+
+                    val claim = item.optString("quality")
+                    if (server == "austin" && claim != "English") continue
+                    if (server == "delhi" && claim != "Hindi") continue
+                    val quality = claim.takeIf { it.matches(Regex("(2160|1080|720|480|360)p")) } ?: "Auto"
+                    val linkType = when {
+                        sourceUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
+                        sourceUrl.contains(".mp4", true) || sourceUrl.contains(".mkv", true) -> ExtractorLinkType.VIDEO
+                        else -> INFER_TYPE
+                    }
+                    callback(
+                        newExtractorLink(
+                            "Vidy[${server.capitalizeServer()}]",
+                            "Vidy[${server.capitalizeServer()}] $quality",
+                            sourceUrl,
+                            linkType
+                        ) {
+                            this.quality = getIndexQuality(quality)
+                            this.headers = headers
+                        }
+                    )
+                }
+
+                val subtitles = decoded.optJSONArray("subtitles") ?: JSONArray()
+                for (i in 0 until subtitles.length()) {
+                    val item = subtitles.optJSONObject(i) ?: continue
+                    val subtitleUrl = item.optString("url").takeIf { it.isNotBlank() } ?: continue
+                    val language = item.optString("language")
+                        .ifBlank { item.optString("lang").ifBlank { "Unknown" } }
+                    mySubtitleCallback(language, subtitleUrl, subtitleCallback, "Vidy")
+                }
+            }.onFailure { error ->
+                Log.w("Vidy", "$server backend failed: ${error.message}")
+            }
+        }
+    }
+
+    private fun decodeVidyPayload(payload: String, seed: String, mediaId: Int): JSONObject {
+        val normalized = payload.trim().replace('-', '+').replace('_', '/')
+        val padded = normalized + "=".repeat((4 - normalized.length % 4) % 4)
+        val data = android.util.Base64.decode(padded, android.util.Base64.DEFAULT)
+
+        fun mix(input: Int): Int {
+            var value = input
+            value = ((value xor (value ushr 16)) * 0x85ebca6b).toInt()
+            value = ((value xor (value ushr 13)) * 0xc2b2ae35).toInt()
+            return value xor (value ushr 16)
+        }
+
+        var hashed = 0x811c9dc5.toInt()
+        seed.forEach { char ->
+            hashed = ((hashed xor char.code) * 0x01000193).toInt()
+        }
+        var state = mix(mix(hashed) xor mix(mediaId xor 0x9e3779b9.toInt()))
+        val table = HashMap<Int, Int>()
+        repeat(8) { index ->
+            val slot = ((state.toLong() and 0xffffffffL) % 61L).toInt()
+            state = Integer.rotateLeft(state + 0x9e3779b9.toInt(), 7 + index)
+            table[slot] = state xor mix(state)
+            state = mix(state + slot)
+        }
+        state = mix(0xa5a5a5a5.toInt() xor state)
+
+        var offset = 0
+        while (offset < data.size) {
+            val slot = Integer.remainderUnsigned(state, 61)
+            val existed = table.containsKey(slot)
+            val other = (table[slot] ?: 0) xor (0x9e3779b9L * (offset / 4 + 1).toLong()).toInt()
+            val combined = (state xor other) or if (existed) (state and other) else 0
+            state = mix(
+                (Integer.rotateLeft(combined + state, slot) xor
+                    Integer.rotateLeft(state, slot * 7)) + 0x9e3779b9.toInt()
+            )
+            table[slot] = state
+            for (index in 0 until minOf(4, data.size - offset)) {
+                data[offset + index] = (data[offset + index].toInt() xor
+                    ((state ushr (index * 8)) and 0xff)).toByte()
+            }
+            offset += 4
+        }
+
+        val magic = byteArrayOf(0x6d, 0x76, 0x6d, 0x31)
+        if (data.size < magic.size || !data.copyOfRange(0, magic.size).contentEquals(magic)) {
+            throw IllegalArgumentException("Invalid Vidy seed or encrypted payload")
+        }
+        return JSONObject(String(data, 4, data.size - 4, Charsets.UTF_8))
+    }
+
     suspend fun invokeVideasy(
         title: String? = null,
         tmdbId: Int? = null,
